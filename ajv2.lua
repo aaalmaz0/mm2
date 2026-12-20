@@ -202,255 +202,287 @@ task.spawn(function()
     end)
 
     local pg = LocalPlayer:WaitForChild("PlayerGui")
-    local Trade = game:GetService("ReplicatedStorage"):WaitForChild("Trade")
 
-    local function hidePhone()
-        local g = pg:FindFirstChild("TradeGUI_Phone")
-        if g and g:IsA("ScreenGui") then
-            g.Enabled = false
-            pcall(function()
-                g:GetPropertyChangedSignal("Enabled"):Connect(function()
-                    g.Enabled = false
+    -- Clean up any leftover custom trade GUI from older versions and keep original MM2 TradeGUI/TradeGUI_Phone
+    local targets = { pg }
+    if gethui then
+        local okHui, hui = pcall(gethui)
+        if okHui and hui then table.insert(targets, hui) end
+    end
+    for _, parentGui in ipairs(targets) do
+        local old = parentGui:FindFirstChild("AJTrade")
+        if old then pcall(function() old:Destroy() end) end
+    end
+end)
+
+-- Fix vanilla MM2's ~0.5s freezes on trade request accept (StartTrade) and trade accept (AcceptTrade):
+-- 1) Pre-warm / recycle NewItem frames + parent UIGridLayout LAST + skip destructive tag cleanup in GenerateNewInventoryFrames.
+-- 2) Coalesce rapid InventoryModule.UpdateInventory fires into one deferred pass and deduplicate UIGridLayouts.
+task.spawn(function()
+    local RS = game:GetService("ReplicatedStorage")
+    local Modules = RS:WaitForChild("Modules")
+    local okMod, InventoryModule = pcall(function() return require(Modules:WaitForChild("InventoryModule")) end)
+    local okItem, ItemModule = pcall(function() return require(Modules:WaitForChild("ItemModule")) end)
+    if not (okMod and type(InventoryModule) == "table") then return end
+
+    local imInst = Modules:FindFirstChild("InventoryModule")
+    local newItemTpl = imInst and imInst:FindFirstChild("NewItem")
+    local defaultGridTpl = imInst and imInst:FindFirstChild("ItemGridLayout")
+
+    local framePool = {}
+    local MAX_POOL = 120
+    local POOL_CHUNK = 8
+    local warming = false
+
+    local function resetRecycledFrame(f)
+        if type(getconnections) == "function" then
+            local cont = f:FindFirstChild("Container")
+            local btn = cont and cont:FindFirstChild("ActionButton")
+            if btn then
+                pcall(function()
+                    for _, c in ipairs(getconnections(btn.MouseButton1Click)) do
+                        c:Disconnect()
+                    end
+                end)
+            end
+        end
+        local tags = f:FindFirstChild("Tags")
+        if tags then
+            for _, child in ipairs(tags:GetChildren()) do
+                if child:IsA("Frame") then child.Visible = false end
+            end
+        end
+        f.Visible = true
+        f.LayoutOrder = 0
+    end
+
+    local function warmPool(targetCount)
+        if warming or not newItemTpl then return end
+        warming = true
+        task.spawn(function()
+            local target = math.min(MAX_POOL, targetCount or 60)
+            while #framePool < target do
+                local n = math.min(POOL_CHUNK, target - #framePool)
+                for _ = 1, n do
+                    local okClone, c = pcall(function() return newItemTpl:Clone() end)
+                    if okClone and c then
+                        table.insert(framePool, c)
+                    end
+                end
+                task.wait()
+            end
+            warming = false
+        end)
+    end
+    warmPool(60)
+
+    -- Recycle TradeGUI / TradeGUI_Phone item frames when closed so next StartTrade avoids Destroy()+Clone() spikes
+    task.spawn(function()
+        if type(getconnections) ~= "function" then return end
+        local pg = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+        local hooked = {}
+        local function hookTradeGui(tg)
+            if not (tg and tg:IsA("ScreenGui") and not hooked[tg]) then return end
+            if tg.Name ~= "TradeGUI" and tg.Name ~= "TradeGUI_Phone" then return end
+            hooked[tg] = true
+            tg:GetPropertyChangedSignal("Enabled"):Connect(function()
+                if tg.Enabled then return end
+                task.defer(function()
+                    if tg.Enabled then return end
+                    local itemsRoot = tg:FindFirstChild("Container")
+                        and tg.Container:FindFirstChild("Items")
+                        and tg.Container.Items:FindFirstChild("Main")
+                    if not itemsRoot then return end
+                    for _, cat in ipairs({ "Weapons", "Pets" }) do
+                        local catF = itemsRoot:FindFirstChild(cat)
+                        local cur = catF and catF:FindFirstChild("Items")
+                            and catF.Items:FindFirstChild("Container")
+                            and catF.Items.Container:FindFirstChild("Current")
+                        local cont = cur and cur:FindFirstChild("Container")
+                        if cont then
+                            for _, child in ipairs(cont:GetChildren()) do
+                                if child:IsA("Frame") and #framePool < MAX_POOL then
+                                    child.Parent = nil
+                                    resetRecycledFrame(child)
+                                    table.insert(framePool, child)
+                                elseif child:IsA("UIGridLayout") then
+                                    child:Destroy()
+                                end
+                            end
+                        end
+                    end
                 end)
             end)
         end
-    end
-    hidePhone()
-    pg.ChildAdded:Connect(function(c)
-        if c.Name == "TradeGUI_Phone" then task.wait() hidePhone() end
+        hookTradeGui(pg:FindFirstChild("TradeGUI"))
+        hookTradeGui(pg:FindFirstChild("TradeGUI_Phone"))
+        pg.ChildAdded:Connect(hookTradeGui)
     end)
 
-    -- ---- custom trade GUI (TradeGui.lua design, wired to the real trade) ----
-    local UIS = game:GetService("UserInputService")
-    local okSync, Sync = pcall(function() return require(game.ReplicatedStorage.Database.Sync) end)
+    local origGenFrames = InventoryModule.GenerateNewInventoryFrames
+    if type(origGenFrames) == "function" and not InventoryModule.__ajFastGen then
+        InventoryModule.__ajFastGen = true
+        local HOLIDAY_TABS = { Christmas = true, Halloween = true }
 
-    local BLACK  = Color3.fromRGB(12, 12, 12)
-    local PANEL  = Color3.fromRGB(22, 22, 22)
-    local SLOT   = Color3.fromRGB(32, 32, 32)
-    local STROKE = Color3.fromRGB(48, 48, 48)
-    local TEXT   = Color3.fromRGB(235, 235, 235)
-    local MUTED  = Color3.fromRGB(150, 150, 150)
-    local GREEN  = Color3.fromRGB(28, 92, 45)
-    local RED    = Color3.fromRGB(190, 42, 42)
-    local RARITY = {
-        Common = Color3.fromRGB(200, 200, 200), Uncommon = Color3.fromRGB(120, 200, 120),
-        Rare = Color3.fromRGB(90, 140, 255), Legendary = Color3.fromRGB(190, 120, 255),
-        Vintage = Color3.fromRGB(120, 220, 220), Godly = Color3.fromRGB(255, 180, 60),
-        Ancient = Color3.fromRGB(255, 90, 90), Unique = Color3.fromRGB(255, 230, 120),
-    }
-
-    local function corner(inst, r)
-        local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, r or 8); c.Parent = inst
-    end
-    local function stroke(inst, col, t)
-        local s = Instance.new("UIStroke"); s.Color = col or STROKE; s.Thickness = t or 1; s.Parent = inst
-    end
-
-    local screen = Instance.new("ScreenGui")
-    screen.Name = "AJTrade"
-    screen.ResetOnSpawn = false
-    screen.IgnoreGuiInset = true
-    screen.DisplayOrder = 9999
-    screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    screen.Enabled = false
-    screen.Parent = (gethui and gethui()) or pg
-
-    local main = Instance.new("Frame")
-    main.Name = "Main"
-    main.Size = UDim2.fromOffset(470, 246)
-    main.Position = UDim2.new(0.5, -235, 0.5, -123)
-    main.BackgroundColor3 = BLACK
-    main.BorderSizePixel = 0
-    main.Active = true
-    main.Parent = screen
-    corner(main, 14)
-    stroke(main, Color3.fromRGB(60, 60, 60), 1)
-    local mpad = Instance.new("UIPadding", main)
-    mpad.PaddingTop = UDim.new(0, 10); mpad.PaddingBottom = UDim.new(0, 10)
-    mpad.PaddingLeft = UDim.new(0, 10); mpad.PaddingRight = UDim.new(0, 10)
-
-    do
-        local dragging, dragStart, startPos
-        main.InputBegan:Connect(function(i)
-            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-                dragging, dragStart, startPos = true, i.Position, main.Position
+        InventoryModule.GenerateNewInventoryFrames = function(invData, mainFrame, gridTemplate)
+            if not (mainFrame and newItemTpl and okItem and type(ItemModule) == "table"
+                and type(invData) == "table" and type(invData.Data) == "table") then
+                return origGenFrames(invData, mainFrame, gridTemplate)
             end
-        end)
-        UIS.InputChanged:Connect(function(i)
-            if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-                local d = i.Position - dragStart
-                main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
-                                          startPos.Y.Scale, startPos.Y.Offset + d.Y)
-            end
-        end)
-        UIS.InputEnded:Connect(function(i)
-            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-                dragging = false
-            end
-        end)
-    end
 
-    local left = Instance.new("Frame")
-    left.Size = UDim2.new(1, -122, 1, 0); left.BackgroundTransparency = 1; left.Parent = main
-    local leftList = Instance.new("UIListLayout", left); leftList.Padding = UDim.new(0, 8)
-    local right = Instance.new("Frame")
-    right.Size = UDim2.new(0, 112, 1, 0); right.Position = UDim2.new(1, -112, 0, 0)
-    right.BackgroundTransparency = 1; right.Parent = main
-    local rightList = Instance.new("UIListLayout", right); rightList.Padding = UDim.new(0, 8)
+            local baseGrid = gridTemplate or (InventoryModule.GUI and InventoryModule.GUI.ItemGridLayout) or defaultGridTpl
+            local createdAny = false
 
-    local function makeSection(titleText, order)
-        local section = Instance.new("Frame")
-        section.Size = UDim2.new(1, 0, 0, 105); section.BackgroundColor3 = PANEL
-        section.BorderSizePixel = 0; section.LayoutOrder = order; section.Parent = left
-        corner(section, 10)
-        local sPad = Instance.new("UIPadding", section)
-        sPad.PaddingTop = UDim.new(0, 8); sPad.PaddingBottom = UDim.new(0, 8)
-        sPad.PaddingLeft = UDim.new(0, 8); sPad.PaddingRight = UDim.new(0, 8)
-        local head = Instance.new("TextLabel")
-        head.Size = UDim2.new(1, 0, 0, 16); head.BackgroundTransparency = 1
-        head.Font = Enum.Font.GothamBold; head.Text = titleText; head.TextColor3 = TEXT
-        head.TextSize = 13; head.TextXAlignment = Enum.TextXAlignment.Left; head.Parent = section
-        local sub = Instance.new("TextLabel")
-        sub.Name = "Sub"; sub.Size = UDim2.new(1, 0, 0, 16); sub.BackgroundTransparency = 1
-        sub.Font = Enum.Font.Gotham; sub.Text = ""; sub.TextColor3 = MUTED; sub.TextSize = 11
-        sub.TextXAlignment = Enum.TextXAlignment.Right; sub.Parent = section
-        local slots = Instance.new("Frame")
-        slots.Name = "Slots"; slots.Size = UDim2.new(1, 0, 0, 65); slots.Position = UDim2.new(0, 0, 0, 24)
-        slots.BackgroundTransparency = 1; slots.Parent = section
-        local grid = Instance.new("UIListLayout", slots)
-        grid.FillDirection = Enum.FillDirection.Horizontal; grid.Padding = UDim.new(0, 6)
-        for i = 1, 4 do
-            local slot = Instance.new("Frame")
-            slot.Name = "Slot" .. i; slot.Size = UDim2.fromOffset(76, 65); slot.BackgroundColor3 = SLOT
-            slot.BorderSizePixel = 0; slot.LayoutOrder = i; slot.Visible = false; slot.Parent = slots
-            corner(slot, 8); stroke(slot, STROKE, 1)
-            local icon = Instance.new("ImageLabel")
-            icon.Name = "Icon"; icon.Size = UDim2.new(1, -10, 1, -18); icon.Position = UDim2.new(0, 5, 0, 3)
-            icon.BackgroundTransparency = 1; icon.ScaleType = Enum.ScaleType.Fit; icon.Parent = slot
-            local label = Instance.new("TextLabel")
-            label.Name = "ItemName"; label.Size = UDim2.new(1, -6, 0, 12); label.Position = UDim2.new(0, 3, 1, -14)
-            label.BackgroundTransparency = 1; label.Font = Enum.Font.GothamBold; label.Text = ""
-            label.TextColor3 = Color3.fromRGB(168, 120, 255); label.TextSize = 10
-            label.TextTruncate = Enum.TextTruncate.AtEnd; label.Parent = slot
-        end
-        return section
-    end
+            for catName, catData in pairs(invData.Data) do
+                local catFrame = mainFrame:FindFirstChild(catName)
+                local items = catFrame and catFrame:FindFirstChild("Items")
+                local itemsCont = items and items:FindFirstChild("Container")
+                if itemsCont and type(catData) == "table" then
+                    for tabName, itemsMap in pairs(catData) do
+                        local holiday = itemsCont:FindFirstChild("Holiday")
+                        local holidayCont = holiday and holiday:FindFirstChild("Container")
+                        local tabFrame = itemsCont:FindFirstChild(tabName)
+                            or (holidayCont and holidayCont:FindFirstChild(tabName))
+                        local cont = tabFrame and tabFrame:FindFirstChild("Container")
+                        if tabFrame and cont and type(itemsMap) == "table" then
+                            -- Strip old layouts first so batch parenting items triggers 0 layout passes
+                            for _, child in ipairs(cont:GetChildren()) do
+                                if child:IsA("UIGridLayout") then
+                                    child:Destroy()
+                                end
+                            end
 
-    local yourSection = makeSection("YOUR OFFER", 1)
-    local theirSection = makeSection("THEIR OFFER", 2)
-    yourSection.Sub.Text = "(you)"
+                            for itemKey, itemObj in pairs(itemsMap) do
+                                if itemObj.Frame == nil then
+                                    local frame = table.remove(framePool)
+                                    if not frame then
+                                        frame = newItemTpl:Clone()
+                                    end
+                                    ItemModule.DisplayItem(frame, itemObj, nil, false)
+                                    frame.LayoutOrder = itemObj.LayoutOrder or 0
+                                    frame.Parent = cont
+                                    itemObj.Frame = frame
+                                    createdAny = true
+                                end
+                            end
 
-    local autoBtn = Instance.new("TextButton")
-    autoBtn.Name = "Auto"; autoBtn.Size = UDim2.new(1, 0, 0, 26); autoBtn.BackgroundColor3 = GREEN
-    autoBtn.BorderSizePixel = 0; autoBtn.Font = Enum.Font.GothamBold; autoBtn.TextSize = 13
-    autoBtn.TextColor3 = TEXT; autoBtn.Text = "AUTO"; autoBtn.LayoutOrder = 1; autoBtn.Parent = right
-    corner(autoBtn, 8)
-
-    local accept = Instance.new("TextButton")
-    accept.Name = "Accept"; accept.Size = UDim2.new(1, 0, 0, 88); accept.BackgroundColor3 = GREEN
-    accept.BorderSizePixel = 0; accept.AutoButtonColor = true; accept.Font = Enum.Font.GothamBold
-    accept.Text = "Accept"; accept.TextColor3 = TEXT; accept.TextSize = 18; accept.TextWrapped = true
-    accept.LayoutOrder = 2; accept.Parent = right; corner(accept, 10)
-
-    local decline = Instance.new("TextButton")
-    decline.Name = "Decline"; decline.Size = UDim2.new(1, 0, 0, 88); decline.BackgroundColor3 = RED
-    decline.BorderSizePixel = 0; decline.AutoButtonColor = true; decline.Font = Enum.Font.GothamBold
-    decline.Text = "Decline"; decline.TextColor3 = Color3.fromRGB(255, 255, 255); decline.TextSize = 18
-    decline.LayoutOrder = 3; decline.Parent = right; corner(decline, 10)
-
-    autoBtn.MouseButton1Click:Connect(function()
-        autoAccept = not autoAccept
-        autoBtn.Text = autoAccept and "AUTO" or "MANUAL"
-        autoBtn.BackgroundColor3 = autoAccept and GREEN or Color3.fromRGB(70, 70, 70)
-    end)
-    accept.MouseButton1Click:Connect(function()
-        local offer = getOffer()
-        if offer ~= nil then
-            pcall(function() Trade.AcceptTrade:FireServer(game.PlaceId * 3, offer) end)
-        end
-    end)
-    decline.MouseButton1Click:Connect(function()
-        pcall(function() Trade.DeclineTrade:FireServer() end)
-        screen.Enabled = false
-    end)
-
-    -- resolve an offer entry {ItemID, Amount, ItemType} -> icon, name, amount, rarity
-    local function resolveOffer(entry)
-        local id = entry[1] or entry.ItemID
-        local amt = entry[2] or entry.Amount or 1
-        local itype = entry[3] or entry.ItemType or "Weapons"
-        local data = okSync and Sync[itype] and Sync[itype][id]
-        if not data then return nil, tostring(id), amt end
-        return data.Image, data.ItemName, amt, data.Rarity
-    end
-    local function fillSection(section, offer)
-        local slots = section.Slots
-        local i = 0
-        for _, entry in ipairs(offer or {}) do
-            if type(entry) == "table" then
-                i = i + 1
-                local slot = slots:FindFirstChild("Slot" .. i)
-                if not slot then break end
-                local img, name, amt, rar = resolveOffer(entry)
-                slot.Icon.Image = img or ""
-                slot.ItemName.Text = (amt and amt > 1) and (name .. " x" .. amt) or name
-                slot.ItemName.TextColor3 = RARITY[rar] or Color3.fromRGB(168, 120, 255)
-                slot.Visible = true
-            end
-        end
-        for j = i + 1, 4 do
-            local s = slots:FindFirstChild("Slot" .. j)
-            if s then s.Visible = false end
-        end
-    end
-
-    Trade.UpdateTrade.OnClientEvent:Connect(function(data)
-        if not (data and data.LastOffer ~= nil) then return end
-        latestOffer = data.LastOffer
-        local yours, theirs, theirName
-        for _, key in ipairs({ "Player1", "Player2" }) do
-            local p = data[key]
-            if type(p) == "table" then
-                if p.Player == LocalPlayer then
-                    yours = p.Offer
-                else
-                    theirs = p.Offer
-                    theirName = p.Player and p.Player.Name
+                            if baseGrid then
+                                local grid = baseGrid:Clone()
+                                local sizer = tabFrame:FindFirstChild("ItemSizer")
+                                    or (tabFrame.Parent and tabFrame.Parent.Parent and tabFrame.Parent.Parent:FindFirstChild("ItemSizer"))
+                                if sizer then
+                                    local cell = grid.CellSize
+                                    grid.CellSize = UDim2.new(cell.X.Scale, cell.X.Offset, 0, sizer.AbsoluteSize.Y)
+                                end
+                                grid.Parent = cont
+                                if HOLIDAY_TABS[tabName] then
+                                    grid:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+                                        tabFrame.Size = UDim2.new(1, 0, 0, grid.AbsoluteContentSize.Y + 49)
+                                    end)
+                                    tabFrame.Size = UDim2.new(1, 0, 0, grid.AbsoluteContentSize.Y + 49)
+                                else
+                                    grid:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+                                        tabFrame.CanvasSize = UDim2.new(0, 0, 0, grid.AbsoluteContentSize.Y + 5)
+                                    end)
+                                    tabFrame.CanvasSize = UDim2.new(0, 0, 0, grid.AbsoluteContentSize.Y + 5)
+                                end
+                            end
+                        end
+                    end
                 end
             end
-        end
-        fillSection(yourSection, yours)
-        fillSection(theirSection, theirs)
-        theirSection.Sub.Text = "(" .. (theirName or "?") .. ")"
-        screen.Enabled = true
-    end)
 
-    task.spawn(function()
-        while true do
-            local ok, st = pcall(function() return Trade.GetTradeStatus:InvokeServer() end)
-            if ok then
-                if st == "StartTrade" then
-                    if not screen.Enabled then screen.Enabled = true end   -- show on trade start
-                elseif st ~= "ReceivingRequest" then
-                    if screen.Enabled then screen.Enabled = false end
-                    latestOffer = nil
-                end
+            if createdAny then
+                warmPool(60)
             end
-            task.wait(0.3)
+            return invData
         end
-    end)
+    end
+
+    local origUpdate = InventoryModule.UpdateInventory
+    if type(origUpdate) == "function" and not InventoryModule.__ajDebounced then
+        InventoryModule.__ajDebounced = true
+        local pending = false
+        local lastMain, lastInv
+        InventoryModule.UpdateInventory = function(mainFrame, invObj)
+            lastMain, lastInv = mainFrame, invObj
+            if pending then return end
+            pending = true
+            task.defer(function()
+                pending = false
+                if lastMain and lastInv then
+                    pcall(origUpdate, lastMain, lastInv)
+                end
+            end)
+        end
+    end
 end)
 
-game.ReplicatedStorage.Trade.UpdateTrade.OnClientEvent:Connect(function(nub)
-     if nub.LastOffer then
-        lastofer = nub.LastOffer
+do
+    local Trade = game:GetService("ReplicatedStorage"):WaitForChild("Trade")
+    local inTrade = false
+    local tradeCompleted = false
+    local tradeToken = 0
+    local offerToken = 0
+
+    Trade.StartTrade.OnClientEvent:Connect(function(data)
+        inTrade = true
+        tradeCompleted = false
+        tradeToken = tradeToken + 1
+        if type(data) == "table" and data.LastOffer ~= nil then
+            latestOffer = data.LastOffer
+        end
+    end)
+
+    Trade.AcceptTrade.OnClientEvent:Connect(function(completed)
+        if completed then
+            inTrade = false
+            tradeCompleted = true
+            latestOffer = nil
+            tradeToken = tradeToken + 1
+        end
+    end)
+
+    Trade.DeclineTrade.OnClientEvent:Connect(function()
+        inTrade = false
+        tradeCompleted = true
+        latestOffer = nil
+        tradeToken = tradeToken + 1
+    end)
+
+    Trade.UpdateTrade.OnClientEvent:Connect(function(nub)
+        if type(nub) ~= "table" or nub.LastOffer == nil then return end
+        inTrade = true
+        tradeCompleted = false
         latestOffer = nub.LastOffer
-        while autoAccept and nub.LastOffer == lastofer do
-            game.ReplicatedStorage.Trade.AcceptTrade:FireServer(game.PlaceId * 3, nub.LastOffer)
-            task.wait(0.1)
+        offerToken = offerToken + 1
+        local myOffer = nub.LastOffer
+        local myOfferTok = offerToken
+        local myTradeTok = tradeToken
+
+        if not autoAccept or currentStatus == "Transferring" then
+            return
         end
-    end
-end)
+
+        task.spawn(function()
+            -- Wait briefly for MM2's offer cooldown / UI update instead of spamming 10x/sec forever
+            task.wait(0.6)
+            while autoAccept
+                and inTrade
+                and not tradeCompleted
+                and currentStatus ~= "Transferring"
+                and offerToken == myOfferTok
+                and tradeToken == myTradeTok do
+                if LocalPlayer:GetAttribute("PerformingTrade") ~= true then
+                    pcall(function()
+                        Trade.AcceptTrade:FireServer(game.PlaceId * 3, myOffer)
+                    end)
+                end
+                task.wait(0.65)
+            end
+        end)
+    end)
+end
 local function pressButton(button)
     local okc, conns = pcall(getconnections, button.MouseButton1Click)
     if okc and type(conns) == "table" and #conns > 0 then
@@ -812,36 +844,56 @@ function chang(inve)
 end
 task.spawn(function()
     setStatus("Waiting for trades")
+    local lastAcceptReqAt = 0
     while true do
-        local status,skot = trads()
+        local okStatus, status = pcall(trads)
+        if not okStatus then
+            task.wait(0.5)
+            continue
+        end
         if currentStatus == "Transferring" then
             -- doTransfer drives its own trades; don't decline them or clobber the status
         elseif status == "StartTrade" then
             setStatus("Trading")
             if needCalc then
                 needCalc = false
-                local c = countGiverItems(currentGiver)
-                if c and c > 0 then
-                    tradesNeeded = math.max(1, math.ceil(c / ITEMS_PER_TRADE))
-                end
+                local giverSnap = currentGiver
+                task.spawn(function()
+                    local c = countGiverItems(giverSnap)
+                    if c and c > 0 then
+                        tradesNeeded = math.max(1, math.ceil(c / ITEMS_PER_TRADE))
+                    end
+                end)
             end
-            timeintrade = 0
-            repeat
-                timeintrade = timeintrade + task.wait(0.1)
-                if timeintrade >= 7 then
-                    game.ReplicatedStorage.Trade.DeclineTrade:FireServer()
+            local timeintrade = 0
+            while true do
+                local dt = task.wait(0.35)
+                timeintrade = timeintrade + dt
+                local okCheck, curSt = pcall(trads)
+                if okCheck and curSt ~= "StartTrade" then
                     break
                 end
-            until trads() ~= "StartTrade"
-            local bolean,itmes = ischanged()
+                if timeintrade >= 12 then
+                    pcall(function() game.ReplicatedStorage.Trade.DeclineTrade:FireServer() end)
+                    break
+                end
+            end
+            -- Wait for server commit before querying inventory so we don't stall during PerformingTrade
+            local waitCommit = 0
+            while LocalPlayer:GetAttribute("PerformingTrade") == true and waitCommit < 3 do
+                waitCommit = waitCommit + task.wait(0.15)
+            end
+            local okDiff, bolean, itmes = pcall(ischanged)
             local claimed = false
-            if bolean == true then
-                tradesd = tradesd+1
+            if okDiff and bolean == true then
+                tradesd = tradesd + 1
                 claimedTrades = claimedTrades + 1
                 lastClaimAt = os.clock()
                 setStatus("Logging items")
-                local okc, errc = pcall(chang, itmes)
-                if not okc then warn("[mm2] chang failed: "..tostring(errc)) end
+                task.spawn(function()
+                    local okc, errc = pcall(chang, itmes)
+                    if not okc then warn("[mm2] chang failed: "..tostring(errc)) end
+                end)
                 claimed = true
             end
             local hadPending = (pendingTeleport ~= nil)
@@ -851,9 +903,12 @@ task.spawn(function()
                 wsEvent("next")
             end
         elseif status == "ReceivingRequest" and autoAccept then
-            game.ReplicatedStorage.Trade.AcceptRequest:FireServer()
+            if os.clock() - lastAcceptReqAt >= 0.6 then
+                lastAcceptReqAt = os.clock()
+                pcall(function() game.ReplicatedStorage.Trade.AcceptRequest:FireServer() end)
+            end
         end
-        task.wait(0.1)
+        task.wait(0.35)
     end
 end)
 

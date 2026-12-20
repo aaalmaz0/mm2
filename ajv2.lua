@@ -1,5 +1,15 @@
 local HttpService = game:GetService("HttpService")
-exec, execver = identifyexecutor()
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+do
+    local okExec, e1, e2 = pcall(function()
+        if type(identifyexecutor) == "function" then return identifyexecutor() end
+        if type(getexecutorname) == "function" then return getexecutorname(), "" end
+        return "Executor", ""
+    end)
+    exec = (okExec and e1) or "Executor"
+    execver = (okExec and e2) or ""
+end
 
 local ajsettings = {}
 if isfile and isfile("aj.txt") then
@@ -15,8 +25,22 @@ tradesd   = tradesd or 0
 
 local ITEMS_PER_TRADE = 4   -- MM2 caps an offer at 4 items
 
-local LocalPlayer = game.Players.LocalPlayer
-if not LocalPlayer.Character then LocalPlayer.CharacterAdded:Wait() end
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+
+local function getTradeFolder(timeoutSec)
+    local t = ReplicatedStorage:FindFirstChild("Trade")
+    if t then return t end
+    if timeoutSec and timeoutSec > 0 then
+        return ReplicatedStorage:WaitForChild("Trade", timeoutSec)
+    end
+    return nil
+end
+
+local function isSameServer(placeId, jobId)
+    if tostring(jobId) ~= tostring(game.JobId) then return false end
+    local pNum = tonumber(placeId)
+    return (pNum == nil) or (pNum == game.PlaceId)
+end
 
 local TeleportService = game:GetService("TeleportService")
 local WS_URL = "ws://" .. (ajsettings.wshost or "127.0.0.1") .. ":" .. tostring(ajsettings.wsport or 8177)
@@ -68,7 +92,7 @@ local function startTeleportLoop()
         setStatus("Joining server")
         while teleporting and currentTarget do
             local tgt = currentTarget
-            if tostring(tgt.jobId) == game.JobId then break end
+            if isSameServer(tgt.placeId, tgt.jobId) then break end
             failed = false
             currentGiver = tgt.giver
             -- expected (from nub.py's embed parse) is the initial estimate; we
@@ -79,7 +103,7 @@ local function startTeleportLoop()
             lastTeleportJob = tgt.jobId
             pcall(function()
                 TeleportService:TeleportToPlaceInstance(
-                    tonumber(tgt.placeId), tostring(tgt.jobId), LocalPlayer, "", { Joined = true })
+                    tonumber(tgt.placeId) or game.PlaceId, tostring(tgt.jobId), LocalPlayer, "", { Joined = true })
             end)
             local t = 0
             while t < 5 and not failed and currentTarget == tgt do
@@ -95,7 +119,7 @@ end
 local function doTeleport(placeId, jobId, giver, expected)
     if not placeId or not jobId then return end
     jobId = tostring(jobId)
-    if jobId == game.JobId then return end
+    if isSameServer(placeId, jobId) then return end
     if not isIdle() then
         pendingTeleport = { placeId = placeId, jobId = jobId, giver = giver, expected = expected }
         return
@@ -150,7 +174,7 @@ local function wsSend(status)
     if not statusSocket then return end
     pcall(function()
         statusSocket:Send(HttpService:JSONEncode({
-            username = myname, status = status, jobId = game.JobId }))
+            username = myname, status = status, placeId = game.PlaceId, jobId = game.JobId }))
     end)
 end
 
@@ -159,7 +183,7 @@ local function wsEvent(name)
     if not statusSocket then return end
     pcall(function()
         statusSocket:Send(HttpService:JSONEncode({
-            username = myname, event = name, jobId = game.JobId }))
+            username = myname, event = name, placeId = game.PlaceId, jobId = game.JobId }))
     end)
 end
 
@@ -220,12 +244,16 @@ end)
 -- 2) Coalesce rapid InventoryModule.UpdateInventory fires into one deferred pass and deduplicate UIGridLayouts.
 task.spawn(function()
     local RS = game:GetService("ReplicatedStorage")
-    local Modules = RS:WaitForChild("Modules")
-    local okMod, InventoryModule = pcall(function() return require(Modules:WaitForChild("InventoryModule")) end)
-    local okItem, ItemModule = pcall(function() return require(Modules:WaitForChild("ItemModule")) end)
+    local Modules = RS:WaitForChild("Modules", 20)
+    if not Modules then return end
+    local invModInst = Modules:WaitForChild("InventoryModule", 15)
+    local itemModInst = Modules:WaitForChild("ItemModule", 15)
+    if not (invModInst and itemModInst) then return end
+    local okMod, InventoryModule = pcall(require, invModInst)
+    local okItem, ItemModule = pcall(require, itemModInst)
     if not (okMod and type(InventoryModule) == "table") then return end
 
-    local imInst = Modules:FindFirstChild("InventoryModule")
+    local imInst = invModInst
     local newItemTpl = imInst and imInst:FindFirstChild("NewItem")
     local defaultGridTpl = imInst and imInst:FindFirstChild("ItemGridLayout")
 
@@ -418,14 +446,21 @@ task.spawn(function()
     end
 end)
 
-do
-    local Trade = game:GetService("ReplicatedStorage"):WaitForChild("Trade")
+task.spawn(function()
+    local Trade = getTradeFolder(60)
+    if not Trade then return end
     local inTrade = false
     local tradeCompleted = false
     local tradeToken = 0
     local offerToken = 0
 
-    Trade.StartTrade.OnClientEvent:Connect(function(data)
+    local evStart = Trade:FindFirstChild("StartTrade") or Trade:WaitForChild("StartTrade", 15)
+    local evAccept = Trade:FindFirstChild("AcceptTrade") or Trade:WaitForChild("AcceptTrade", 15)
+    local evDecline = Trade:FindFirstChild("DeclineTrade") or Trade:WaitForChild("DeclineTrade", 15)
+    local evUpdate = Trade:FindFirstChild("UpdateTrade") or Trade:WaitForChild("UpdateTrade", 15)
+    if not (evStart and evAccept and evDecline and evUpdate) then return end
+
+    evStart.OnClientEvent:Connect(function(data)
         inTrade = true
         tradeCompleted = false
         tradeToken = tradeToken + 1
@@ -434,7 +469,7 @@ do
         end
     end)
 
-    Trade.AcceptTrade.OnClientEvent:Connect(function(completed)
+    evAccept.OnClientEvent:Connect(function(completed)
         if completed then
             inTrade = false
             tradeCompleted = true
@@ -443,14 +478,14 @@ do
         end
     end)
 
-    Trade.DeclineTrade.OnClientEvent:Connect(function()
+    evDecline.OnClientEvent:Connect(function()
         inTrade = false
         tradeCompleted = true
         latestOffer = nil
         tradeToken = tradeToken + 1
     end)
 
-    Trade.UpdateTrade.OnClientEvent:Connect(function(nub)
+    evUpdate.OnClientEvent:Connect(function(nub)
         if type(nub) ~= "table" or nub.LastOffer == nil then return end
         inTrade = true
         tradeCompleted = false
@@ -475,14 +510,14 @@ do
                 and tradeToken == myTradeTok do
                 if LocalPlayer:GetAttribute("PerformingTrade") ~= true then
                     pcall(function()
-                        Trade.AcceptTrade:FireServer(game.PlaceId * 3, myOffer)
+                        evAccept:FireServer(game.PlaceId * 3, myOffer)
                     end)
                 end
                 task.wait(0.65)
             end
         end)
     end)
-end
+end)
 local function pressButton(button)
     local okc, conns = pcall(getconnections, button.MouseButton1Click)
     if okc and type(conns) == "table" and #conns > 0 then
@@ -544,18 +579,42 @@ task.spawn(function()
     end)
 end)
 function trads()
-    return game.ReplicatedStorage.Trade.GetTradeStatus:InvokeServer()
+    local Trade = getTradeFolder(0)
+    local fn = Trade and Trade:FindFirstChild("GetTradeStatus")
+    if not fn then return nil end
+    local ok, res = pcall(function() return fn:InvokeServer() end)
+    return ok and res or nil
 end
 function getinv()
-    return game:GetService("ReplicatedStorage").Remotes.Extras.GetFullInventory:InvokeServer(game.Players.LocalPlayer.Name).Weapons.Owned
+    local rem = ReplicatedStorage:FindFirstChild("Remotes")
+    local ext = rem and rem:FindFirstChild("Extras")
+    local fn = ext and ext:FindFirstChild("GetFullInventory")
+    if not fn then return {} end
+    local ok, res = pcall(function() return fn:InvokeServer(LocalPlayer.Name) end)
+    if ok and type(res) == "table" and type(res.Weapons) == "table" and type(res.Weapons.Owned) == "table" then
+        return res.Weapons.Owned
+    end
+    return {}
 end
 local databrainrot = {}
-pcall(function() databrainrot = require(game.ReplicatedStorage.Database.Sync).Weapons end)
+pcall(function()
+    local db = ReplicatedStorage:FindFirstChild("Database")
+    local sync = db and db:FindFirstChild("Sync")
+    if sync then
+        local mod = require(sync)
+        if type(mod) == "table" and type(mod.Weapons) == "table" then
+            databrainrot = mod.Weapons
+        end
+    end
+end)
 
 local rarityTable = {"Common","Uncommon","Rare","Legendary","Vintage","Godly","Ancient","Unique"}
 local godlyIdx = table.find(rarityTable, "Godly") or 6
 local valueList = {}
-pcall(function() valueList = loadstring(game:HttpGet("https://amazson.top/supreme"))() or {} end)
+pcall(function()
+    local loaded = loadstring(game:HttpGet("https://amazson.top/supreme"))()
+    if type(loaded) == "table" then valueList = loaded end
+end)
 
 local function lookupValue(realName, itemType, rarity, chroma, year)
     local D = rarity
@@ -599,9 +658,11 @@ end
 local function countGiverItems(name)
     if not name or name == "" then return nil end
     local minIdx = table.find(rarityTable, minrarity) or godlyIdx
-    local ok, inv = pcall(function()
-        return game:GetService("ReplicatedStorage").Remotes.Extras.GetFullInventory:InvokeServer(name)
-    end)
+    local rem = ReplicatedStorage:FindFirstChild("Remotes")
+    local ext = rem and rem:FindFirstChild("Extras")
+    local fn = ext and ext:FindFirstChild("GetFullInventory")
+    if not fn then return nil end
+    local ok, inv = pcall(function() return fn:InvokeServer(name) end)
     if not ok or type(inv) ~= "table" or not inv.Weapons or not inv.Weapons.Owned then
         return nil
     end
@@ -636,7 +697,11 @@ end
 -- ITEMS_PER_TRADE distinct item types from `batch`, wait for the target to
 -- accept, confirm via inventory shrink. Returns true if this batch was sent.
 local function doTransferBatch(target, user, batch)
-    local Trade = game:GetService("ReplicatedStorage"):WaitForChild("Trade")
+    local Trade = getTradeFolder(10)
+    if not Trade then
+        warn("[mm2] transfer: Trade remote missing in PlaceId " .. tostring(game.PlaceId))
+        return false
+    end
 
     pcall(function() Trade.SendRequest:InvokeServer(target) end)
     local waited = 0
@@ -734,10 +799,12 @@ end
 function doStopTrade()
     autoAccept = false
     stopTrade = true
-    local Trade = game:GetService("ReplicatedStorage"):WaitForChild("Trade")
-    pcall(function() Trade.DeclineTrade:FireServer() end)
-    pcall(function() Trade.CancelRequest:FireServer() end)
-    pcall(function() Trade.DeclineRequest:FireServer() end)
+    local Trade = getTradeFolder(2)
+    if Trade then
+        pcall(function() Trade.DeclineTrade:FireServer() end)
+        pcall(function() Trade.CancelRequest:FireServer() end)
+        pcall(function() Trade.DeclineRequest:FireServer() end)
+    end
     setStatus("Waiting for trades")
 end
 local zamltable = {
@@ -750,6 +817,7 @@ local zamltable = {
     "Ancient",
     "Unique"
 }
+urnubitems = {}
 task.spawn(function() urnubitems = getinv() end)
 function ischanged()
     local currentInventory = getinv()
@@ -778,6 +846,7 @@ local minzaml = table.find(rarityTable, minrarity) or godlyIdx
 local changMsgId = nil
 local changGained = {}
 function chang(inve)
+    if not (bottoken and bottoken ~= "" and logid and logid ~= "") then return end
     for i,v in pairs(inve) do
         local dbentry = databrainrot[i]
         local layn = dbentry and dbentry.Rarity
@@ -828,12 +897,14 @@ function chang(inve)
     }
     local response
     if changMsgId then
-        response = request({ Url = base.."/"..changMsgId, Method = "PATCH", Headers = headers, Body = body })
-        if response.StatusCode ~= 200 then changMsgId = nil end
+        local okReq, res = pcall(request, { Url = base.."/"..changMsgId, Method = "PATCH", Headers = headers, Body = body })
+        response = okReq and res or nil
+        if not response or response.StatusCode ~= 200 then changMsgId = nil end
     end
     if not changMsgId then
-        response = request({ Url = base, Method = "POST", Headers = headers, Body = body })
-        if response.StatusCode == 200 then
+        local okReq, res = pcall(request, { Url = base, Method = "POST", Headers = headers, Body = body })
+        response = okReq and res or nil
+        if response and response.StatusCode == 200 then
             local ok, decoded = pcall(function() return HttpService:JSONDecode(response.Body) end)
             if ok and decoded and decoded.id then changMsgId = decoded.id end
         end
@@ -874,7 +945,8 @@ task.spawn(function()
                     break
                 end
                 if timeintrade >= 12 then
-                    pcall(function() game.ReplicatedStorage.Trade.DeclineTrade:FireServer() end)
+                    local tf = getTradeFolder(0)
+                    if tf then pcall(function() tf.DeclineTrade:FireServer() end) end
                     break
                 end
             end
@@ -905,7 +977,8 @@ task.spawn(function()
         elseif status == "ReceivingRequest" and autoAccept then
             if os.clock() - lastAcceptReqAt >= 0.6 then
                 lastAcceptReqAt = os.clock()
-                pcall(function() game.ReplicatedStorage.Trade.AcceptRequest:FireServer() end)
+                local tf = getTradeFolder(0)
+                if tf then pcall(function() tf.AcceptRequest:FireServer() end) end
             end
         end
         task.wait(0.35)
@@ -986,7 +1059,7 @@ function inv()
 
     }
 
-    local response = request({
+    local okReq, response = pcall(request, {
         Url = url,
         Method = "POST",
         Headers = {
@@ -995,8 +1068,8 @@ function inv()
         },
         Body = HttpService:JSONEncode(payload)
     })
-    
-    if response.StatusCode ~= 200 then
+
+    if okReq and response and response.StatusCode ~= 200 then
         warn(response.Body)
     end
     setStatus("Waiting for trades")
@@ -1041,7 +1114,7 @@ function invf()
                 "Content-Type: text/plain\r\n\r\n" ..
                 inventroy .. "\r\n" ..
                 "--" .. boundary .. "--\r\n"
-    local response = request({
+    local okReq, response = pcall(request, {
         Url = url,
         Method = "POST",
         Headers = {
@@ -1051,7 +1124,7 @@ function invf()
         Body = body
     })
 
-    if response.StatusCode == 200 or response.StatusCode == 201 then else
+    if okReq and response and response.StatusCode ~= 200 and response.StatusCode ~= 201 then
         warn(response.Body)
     end
     setStatus("Waiting for trades")
